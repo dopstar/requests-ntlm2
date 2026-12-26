@@ -2,6 +2,7 @@
 
 import io
 from typing import Any, BinaryIO, Dict, Optional, Tuple, cast
+from urllib.parse import urlparse
 
 from ntlm_auth.session_security import SessionSecurity
 from requests import PreparedRequest, Response
@@ -63,6 +64,11 @@ class HttpNtlmAuth(AuthBase):
         # by libraries that call requests_ntlm to encrypt and decrypt the
         # messages sent after authentication
         self.session_security: Optional[SessionSecurity] = None
+        # Origin of the request this handler was attached to. Redirects copy
+        # the response hook without re-running __call__, so this binding is
+        # what stops a cross-host redirect from harvesting an NTLM response
+        # computed for an attacker-chosen challenge.
+        self._bound_origin: Optional[Tuple[str, str]] = None
 
     def retry_using_http_ntlm_auth(
         self,
@@ -155,8 +161,20 @@ class HttpNtlmAuth(AuthBase):
 
         return response3
 
+    def _challenge_is_for_bound_origin(self, r: Response) -> bool:
+        if self._bound_origin is None:
+            return True
+        bound_scheme, bound_host = self._bound_origin
+        parsed = urlparse(r.url or "")
+        if (parsed.hostname or "").lower() != bound_host:
+            return False
+        # Never answer a challenge after an https to http downgrade.
+        return not (bound_scheme == "https" and parsed.scheme == "http")
+
     def response_hook(self, r: Response, **kwargs: Any) -> Response:
         """The actual hook handler."""
+        if not self._challenge_is_for_bound_origin(r):
+            return r
         if r.status_code == 401:
             # Handle server auth.
             www_authenticate = r.headers.get("www-authenticate", "")
@@ -181,6 +199,8 @@ class HttpNtlmAuth(AuthBase):
         # we must keep the connection because NTLM authenticates the
         # connection, not single requests
         r.headers["Connection"] = "Keep-Alive"
+        parsed = urlparse(r.url or "")
+        self._bound_origin = (parsed.scheme.lower(), (parsed.hostname or "").lower())
 
         r.register_hook("response", self.response_hook)
         return r

@@ -389,3 +389,47 @@ class TestAuthType:
         assert auth_type == "Negotiate"
         auth_type = get_auth_type_from_header("Basic")
         assert auth_type is None
+
+
+class TestRedirectOriginBinding:
+    def _bound_auth(self, url):
+        auth = HttpNtlmAuth("DOMAIN\\alice", "Password123!")
+        request = requests.Request("GET", url).prepare()
+        auth(request)
+        return auth
+
+    def _challenge(self, url, status=401):
+        response = requests.Response()
+        response.status_code = status
+        response.url = url
+        header = "WWW-Authenticate" if status == 401 else "Proxy-Authenticate"
+        response.headers[header] = "NTLM"
+        return response
+
+    @mock.patch("requests_ntlm2.auth.HttpNtlmAuth.retry_using_http_ntlm_auth")
+    def test_cross_host_redirect_challenge_is_not_answered(self, mock_retry):
+        auth = self._bound_auth("http://intranet.example/start")
+        response = self._challenge("http://attacker.example/collect")
+        assert auth.response_hook(response) is response
+        mock_retry.assert_not_called()
+
+    @mock.patch("requests_ntlm2.auth.HttpNtlmAuth.retry_using_http_ntlm_auth")
+    def test_same_host_challenge_is_answered(self, mock_retry):
+        auth = self._bound_auth("http://intranet.example/start")
+        response = self._challenge("http://intranet.example/other")
+        auth.response_hook(response)
+        mock_retry.assert_called_once()
+
+    @mock.patch("requests_ntlm2.auth.HttpNtlmAuth.retry_using_http_ntlm_auth")
+    def test_https_downgrade_challenge_is_not_answered(self, mock_retry):
+        auth = self._bound_auth("https://intranet.example/start")
+        response = self._challenge("http://intranet.example/collect")
+        assert auth.response_hook(response) is response
+        mock_retry.assert_not_called()
+
+    @mock.patch("requests_ntlm2.auth.HttpNtlmAuth.retry_using_http_ntlm_auth")
+    def test_http_upgrade_challenge_is_answered(self, mock_retry):
+        auth = self._bound_auth("http://intranet.example/start")
+        response = self._challenge("https://intranet.example/other")
+        auth.response_hook(response)
+        mock_retry.assert_called_once()
